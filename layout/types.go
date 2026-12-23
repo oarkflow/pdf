@@ -10,6 +10,11 @@ import (
 // LayoutArea represents available space for layout.
 type LayoutArea struct {
 	Width, Height float64
+	// Force is set when the area is an entire empty page body and the element
+	// already failed to fit it. The element must then place as much as it can
+	// (splitting indivisible units such as a table row) instead of returning
+	// LayoutNothing, otherwise its content would be lost.
+	Force bool
 }
 
 // LayoutStatus indicates how much of an element was placed.

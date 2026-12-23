@@ -3,6 +3,7 @@ package font
 import (
 	"encoding/binary"
 	"fmt"
+	"sort"
 	"strings"
 	"unicode/utf16"
 
@@ -17,6 +18,27 @@ type EmbeddedFont struct {
 	usedRunes  map[rune]uint16
 	usedShaped map[shapedGlyphKey]uint16
 	nextCID    uint16
+	// identityCID is set for CFF-flavoured OpenType fonts, which are embedded
+	// whole as CIDFontType0: their CIDs must equal glyph IDs.
+	identityCID bool
+}
+
+// isCFFFont reports whether sfnt data carries PostScript (CFF) outlines.
+func isCFFFont(data []byte) bool {
+	if len(data) < 12 {
+		return false
+	}
+	if string(data[:4]) == "OTTO" {
+		return true
+	}
+	n := int(binary.BigEndian.Uint16(data[4:6]))
+	for i := 0; i < n && 12+16*i+4 <= len(data); i++ {
+		tag := string(data[12+16*i : 16+16*i])
+		if tag == "CFF " || tag == "CFF2" {
+			return true
+		}
+	}
+	return false
 }
 
 type glyphUse struct {
@@ -31,13 +53,15 @@ type shapedGlyphKey struct {
 
 // NewEmbeddedFont creates a new EmbeddedFont wrapper.
 func NewEmbeddedFont(face Face, pdfName string) *EmbeddedFont {
+	_, std := face.(*StandardFont)
 	return &EmbeddedFont{
-		Face:       face,
-		PDFName:    pdfName,
-		usedGlyphs: make(map[uint16]glyphUse),
-		usedRunes:  make(map[rune]uint16),
-		usedShaped: make(map[shapedGlyphKey]uint16),
-		nextCID:    1,
+		identityCID: !std && isCFFFont(face.RawData()),
+		Face:        face,
+		PDFName:     pdfName,
+		usedGlyphs:  make(map[uint16]glyphUse),
+		usedRunes:   make(map[rune]uint16),
+		usedShaped:  make(map[shapedGlyphKey]uint16),
+		nextCID:     1,
 	}
 }
 
@@ -74,6 +98,12 @@ func (ef *EmbeddedFont) AddGlyph(gid uint16, unicode string) uint16 {
 }
 
 func (ef *EmbeddedFont) addGlyph(gid uint16, unicode string) uint16 {
+	if ef.identityCID {
+		if _, ok := ef.usedGlyphs[gid]; !ok {
+			ef.usedGlyphs[gid] = glyphUse{GID: gid, Unicode: unicode}
+		}
+		return gid
+	}
 	cid := ef.nextCID
 	ef.nextCID++
 	ef.usedGlyphs[cid] = glyphUse{GID: gid, Unicode: unicode}
@@ -159,12 +189,29 @@ func (ef *EmbeddedFont) buildCIDFontObjects(nextObjNum func() int) []core.PdfInd
 	var objects []core.PdfIndirectObject
 	face := ef.Face
 
+	// Subset the font program to the glyphs actually used. On failure (CFF
+	// outlines, missing tables, ...) the whole font is embedded instead.
+	fontData := face.RawData()
+	baseFont := face.PostScriptName()
+	var gidRemap map[uint16]uint16
+	if fontData != nil && len(ef.usedGlyphs) > 0 && !ef.identityCID {
+		used := make([]uint16, 0, len(ef.usedGlyphs))
+		for _, u := range ef.usedGlyphs {
+			used = append(used, u.GID)
+		}
+		if sub, m, err := SubsetWithMap(fontData, used); err == nil && len(sub) < len(fontData) {
+			fontData = sub
+			gidRemap = m
+			baseFont = subsetTag(used) + "+" + baseFont
+		}
+	}
+
 	// Font descriptor.
 	descNum := nextObjNum()
 	bbox := face.BBox()
 	descDict := core.NewDictionary()
 	descDict.Set("Type", core.PdfName("FontDescriptor"))
-	descDict.Set("FontName", core.PdfName(face.PostScriptName()))
+	descDict.Set("FontName", core.PdfName(baseFont))
 	descDict.Set("Flags", core.PdfInteger(face.Flags()))
 	descDict.Set("FontBBox", core.PdfArray{
 		core.PdfInteger(bbox[0]), core.PdfInteger(bbox[1]),
@@ -182,28 +229,39 @@ func (ef *EmbeddedFont) buildCIDFontObjects(nextObjNum func() int) []core.PdfInd
 	}
 
 	// Font file stream.
-	rawData := face.RawData()
-	if rawData != nil {
+	if fontData != nil {
 		ffNum := nextObjNum()
-		stream := core.NewStream(rawData)
-		stream.Dictionary.Set("Length1", core.PdfInteger(len(rawData)))
+		stream := core.NewStream(fontData)
+		if ef.identityCID {
+			stream.Dictionary.Set("Subtype", core.PdfName("OpenType"))
+		} else {
+			stream.Dictionary.Set("Length1", core.PdfInteger(len(fontData)))
+		}
+		_ = stream.Compress()
 		ffObj := core.PdfIndirectObject{
 			Reference: core.PdfIndirectReference{ObjectNumber: ffNum},
 			Object:    stream,
 		}
-		descDict.Set("FontFile2", core.PdfIndirectReference{ObjectNumber: ffNum})
+		if ef.identityCID {
+			descDict.Set("FontFile3", core.PdfIndirectReference{ObjectNumber: ffNum})
+		} else {
+			descDict.Set("FontFile2", core.PdfIndirectReference{ObjectNumber: ffNum})
+		}
 		objects = append(objects, ffObj)
 	}
 	objects = append(objects, descObj)
 
-	// CID-to-GID map stream.
-	cidMapNum := nextObjNum()
-	cidMapStream := core.NewStream(ef.CIDToGIDMap())
-	cidMapObj := core.PdfIndirectObject{
-		Reference: core.PdfIndirectReference{ObjectNumber: cidMapNum},
-		Object:    cidMapStream,
+	// CID-to-GID map stream (TrueType outlines only; CFF uses CID == GID).
+	cidMapNum := 0
+	if !ef.identityCID {
+		cidMapNum = nextObjNum()
+		cidMapStream := core.NewStream(ef.cidToGIDMap(gidRemap))
+		_ = cidMapStream.Compress()
+		objects = append(objects, core.PdfIndirectObject{
+			Reference: core.PdfIndirectReference{ObjectNumber: cidMapNum},
+			Object:    cidMapStream,
+		})
 	}
-	objects = append(objects, cidMapObj)
 
 	// CIDFont dict.
 	cidNum := nextObjNum()
@@ -214,13 +272,19 @@ func (ef *EmbeddedFont) buildCIDFontObjects(nextObjNum func() int) []core.PdfInd
 
 	cidDict := core.NewDictionary()
 	cidDict.Set("Type", core.PdfName("Font"))
-	cidDict.Set("Subtype", core.PdfName("CIDFontType2"))
-	cidDict.Set("BaseFont", core.PdfName(face.PostScriptName()))
+	if ef.identityCID {
+		cidDict.Set("Subtype", core.PdfName("CIDFontType0"))
+	} else {
+		cidDict.Set("Subtype", core.PdfName("CIDFontType2"))
+	}
+	cidDict.Set("BaseFont", core.PdfName(baseFont))
 	cidDict.Set("CIDSystemInfo", cidSysInfo)
 	cidDict.Set("FontDescriptor", core.PdfIndirectReference{ObjectNumber: descNum})
 	cidDict.Set("DW", core.PdfInteger(1000))
 	cidDict.Set("W", ef.buildWidthArray())
-	cidDict.Set("CIDToGIDMap", core.PdfIndirectReference{ObjectNumber: cidMapNum})
+	if !ef.identityCID {
+		cidDict.Set("CIDToGIDMap", core.PdfIndirectReference{ObjectNumber: cidMapNum})
+	}
 
 	cidObj := core.PdfIndirectObject{
 		Reference: core.PdfIndirectReference{ObjectNumber: cidNum},
@@ -231,6 +295,7 @@ func (ef *EmbeddedFont) buildCIDFontObjects(nextObjNum func() int) []core.PdfInd
 	// ToUnicode CMap stream.
 	tuNum := nextObjNum()
 	tuStream := core.NewStream(ef.ToUnicodeCMap())
+	_ = tuStream.Compress()
 	tuObj := core.PdfIndirectObject{
 		Reference: core.PdfIndirectReference{ObjectNumber: tuNum},
 		Object:    tuStream,
@@ -242,7 +307,7 @@ func (ef *EmbeddedFont) buildCIDFontObjects(nextObjNum func() int) []core.PdfInd
 	t0Dict := core.NewDictionary()
 	t0Dict.Set("Type", core.PdfName("Font"))
 	t0Dict.Set("Subtype", core.PdfName("Type0"))
-	t0Dict.Set("BaseFont", core.PdfName(face.PostScriptName()))
+	t0Dict.Set("BaseFont", core.PdfName(baseFont))
 	t0Dict.Set("Encoding", core.PdfName("Identity-H"))
 	t0Dict.Set("DescendantFonts", core.PdfArray{
 		core.PdfIndirectReference{ObjectNumber: cidNum},
@@ -273,7 +338,11 @@ func (ef *EmbeddedFont) buildWidthArray() core.PdfArray {
 }
 
 // CIDToGIDMap builds the binary map used by CIDFontType2 fonts.
-func (ef *EmbeddedFont) CIDToGIDMap() []byte {
+func (ef *EmbeddedFont) CIDToGIDMap() []byte { return ef.cidToGIDMap(nil) }
+
+// cidToGIDMap builds the CID→GID map, translating glyph IDs through remap
+// (original GID → subset GID) when the font program was subset.
+func (ef *EmbeddedFont) cidToGIDMap(remap map[uint16]uint16) []byte {
 	maxCID := 0
 	for cid := range ef.usedGlyphs {
 		if int(cid) > maxCID {
@@ -282,7 +351,11 @@ func (ef *EmbeddedFont) CIDToGIDMap() []byte {
 	}
 	data := make([]byte, (maxCID+1)*2)
 	for cid, use := range ef.usedGlyphs {
-		binary.BigEndian.PutUint16(data[int(cid)*2:], use.GID)
+		gid := use.GID
+		if remap != nil {
+			gid = remap[gid]
+		}
+		binary.BigEndian.PutUint16(data[int(cid)*2:], gid)
 	}
 	return data
 }
@@ -309,6 +382,26 @@ func (ef *EmbeddedFont) ToUnicodeCMap() []byte {
 
 	b.WriteString("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n")
 	return []byte(b.String())
+}
+
+// subsetTag derives the deterministic six-letter tag required by the PDF
+// spec for subset font names from the set of glyphs.
+func subsetTag(gids []uint16) string {
+	sorted := append([]uint16(nil), gids...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
+	h := uint32(2166136261)
+	for _, g := range sorted {
+		h = (h ^ uint32(g)) * 16777619
+	}
+	tag := make([]byte, 6)
+	for i := range tag {
+		tag[i] = 'A' + byte(h%26)
+		h /= 26
+		if i == 3 {
+			h ^= 0x9e3779b9
+		}
+	}
+	return string(tag)
 }
 
 func utf16Hex(s string) string {

@@ -145,6 +145,11 @@ func renderPagesWithHF(elements []Element, headerEls, footerEls []Element, pageW
 
 		area := LayoutArea{Width: availWidth, Height: remaining}
 		plan := el.PlanLayout(area)
+		if plan.Status == LayoutFull && plan.Consumed > remaining+0.5 {
+			// Claims to be fully placed but is taller than the space left:
+			// treat as not fitting so it moves to a new page (or is sliced).
+			plan.Status = LayoutNothing
+		}
 
 		switch plan.Status {
 		case LayoutFull:
@@ -163,8 +168,21 @@ func renderPagesWithHF(elements []Element, headerEls, footerEls []Element, pageW
 			if remaining < bodyAvailHeight || cursorY > marginTop+headerHeight {
 				startNewPage()
 				queue = append([]Element{el}, queue...)
-			} else {
-				drawBlocksFn(plan.Blocks, marginLeft, cursorY, currentCtx, &currentStruct, &nextMCID, pageHeight, len(pages), tagged)
+				break
+			}
+			// Already at the top of an empty page: the element can never fit
+			// as a whole, so ask it to place whatever it can.
+			forced := PlanForced(el, area)
+			drawBlocksFn(forced.Blocks, marginLeft, cursorY, currentCtx, &currentStruct, &nextMCID, pageHeight, len(pages), tagged)
+			switch forced.Status {
+			case LayoutPartial:
+				startNewPage()
+				if forced.Overflow != nil {
+					queue = append([]Element{forced.Overflow}, queue...)
+				}
+			case LayoutFull:
+				cursorY += forced.Consumed
+				remaining -= forced.Consumed
 			}
 		}
 	}

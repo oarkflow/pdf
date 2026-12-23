@@ -92,6 +92,9 @@ type PositionedGlyph struct {
 	YAdvance float64
 	XOffset  float64
 	YOffset  float64
+	// PDFAdvance is the advance the PDF viewer applies after showing the glyph
+	// (the font's /W width), which TJ adjustments are measured against.
+	PDFAdvance float64
 }
 
 // PrepareShapedText registers shaped glyphs for an embedded font and returns
@@ -117,12 +120,17 @@ func PrepareShapedText(ctx *DrawContext, name string, bold, italic bool, face pd
 	glyphs = make([]PositionedGlyph, 0, len(shaped))
 	for _, g := range shaped {
 		encoded := entry.Embedded.EncodedGlyph(g.GlyphID, g.Cluster)
+		pdfW := face.GlyphAdvance(g.GlyphID)
+		if upem != 1000 {
+			pdfW = pdfW * 1000 / upem
+		}
 		glyphs = append(glyphs, PositionedGlyph{
-			Operand:  "<" + strings.ToUpper(hex.EncodeToString([]byte(encoded))) + ">",
-			XAdvance: float64(g.XAdvance) * scale,
-			YAdvance: float64(g.YAdvance) * scale,
-			XOffset:  float64(g.XOffset) * scale,
-			YOffset:  float64(g.YOffset) * scale,
+			PDFAdvance: float64(pdfW) * fontSize / 1000,
+			Operand:    "<" + strings.ToUpper(hex.EncodeToString([]byte(encoded))) + ">",
+			XAdvance:   float64(g.XAdvance) * scale,
+			YAdvance:   float64(g.YAdvance) * scale,
+			XOffset:    float64(g.XOffset) * scale,
+			YOffset:    float64(g.YOffset) * scale,
 		})
 	}
 	storeFontEntry(ctx, name, bold, italic, face, entry)
@@ -134,4 +142,64 @@ func escapePDFText(s string) string {
 	s = strings.ReplaceAll(s, "(", "\\(")
 	s = strings.ReplaceAll(s, ")", "\\)")
 	return s
+}
+
+// WriteShapedGlyphs emits a shaped run as a single text object. Consecutive
+// glyphs that only need horizontal placement are written as one TJ array whose
+// numeric adjustments encode the shaper's advances and x-offsets, so text
+// extractors see one contiguous string per cluster run instead of one
+// absolutely positioned glyph at a time. Glyphs with a vertical offset (e.g.
+// raised or lowered marks) are positioned individually. It returns the total
+// horizontal advance.
+func WriteShapedGlyphs(ctx *DrawContext, fontKey string, fontSize float64, glyphs []PositionedGlyph, x, y float64) float64 {
+	if len(glyphs) == 0 || fontSize <= 0 {
+		return 0
+	}
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "BT\n/%s %.1f Tf\n", fontKey, fontSize)
+	unit := 1000 / fontSize // points -> thousandths of text space
+
+	curX, curY := x, y
+	i := 0
+	for i < len(glyphs) {
+		if glyphs[i].YOffset != 0 || glyphs[i].YAdvance != 0 {
+			// Lone glyph with vertical placement.
+			g := glyphs[i]
+			fmt.Fprintf(&sb, "1 0 0 1 %.2f %.2f Tm\n%s Tj\n", curX+g.XOffset, curY+g.YOffset, g.Operand)
+			curX += g.XAdvance
+			curY += g.YAdvance
+			i++
+			continue
+		}
+		// Start a TJ segment at the current pen position.
+		fmt.Fprintf(&sb, "1 0 0 1 %.2f %.2f Tm\n[", curX, curY)
+		pending := 0.0
+		flush := func() {
+			if pending > 0.05 || pending < -0.05 {
+				fmt.Fprintf(&sb, " %s ", trimFloat(pending))
+			}
+			pending = 0
+		}
+		for i < len(glyphs) && glyphs[i].YOffset == 0 && glyphs[i].YAdvance == 0 {
+			g := glyphs[i]
+			pending += -g.XOffset * unit
+			flush()
+			sb.WriteString(g.Operand)
+			// After drawing, the pen sits at curX+xoff+PDFAdvance; move it to
+			// curX+XAdvance.
+			pending = -(g.XAdvance - g.XOffset - g.PDFAdvance) * unit
+			curX += g.XAdvance
+			i++
+		}
+		sb.WriteString("] TJ\n")
+	}
+	sb.WriteString("ET\n")
+	ctx.WriteString(sb.String())
+	return curX - x
+}
+
+func trimFloat(v float64) string {
+	s := fmt.Sprintf("%.2f", v)
+	s = strings.TrimRight(s, "0")
+	return strings.TrimRight(s, ".")
 }

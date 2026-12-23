@@ -16,13 +16,20 @@ type tableEntry struct {
 }
 
 func Subset(data []byte, glyphIDs []uint16) ([]byte, error) {
+	out, _, err := SubsetWithMap(data, glyphIDs)
+	return out, err
+}
+
+// SubsetWithMap behaves like Subset and also returns the mapping from original
+// glyph IDs to glyph IDs in the subset font (glyphs are renumbered densely).
+func SubsetWithMap(data []byte, glyphIDs []uint16) ([]byte, map[uint16]uint16, error) {
 	if len(data) < 12 {
-		return nil, errors.New("font: data too short for TTF")
+		return nil, nil, errors.New("font: data too short for TTF")
 	}
 
 	dir, err := parseTableDirectory(data)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	// Always include glyph 0.
@@ -33,7 +40,7 @@ func Subset(data []byte, glyphIDs []uint16) ([]byte, error) {
 
 	// Resolve composite glyph components.
 	if err := resolveComposites(data, dir, gidSet); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	// Build sorted glyph list; remap old GID -> new GID.
@@ -61,7 +68,7 @@ func Subset(data []byte, glyphIDs []uint16) ([]byte, error) {
 	glyfData := getTable(data, dir, "glyf")
 
 	if headData == nil || locaData == nil || glyfData == nil || hmtxData == nil || maxpData == nil || hheaData == nil {
-		return nil, errors.New("font: missing required tables for subsetting")
+		return nil, nil, errors.New("font: missing required tables for subsetting")
 	}
 
 	// Determine loca format (0=short, 1=long) from head table.
@@ -169,7 +176,11 @@ func Subset(data []byte, glyphIDs []uint16) ([]byte, error) {
 	}
 	sort.Slice(tables, func(i, j int) bool { return tables[i].tag < tables[j].tag })
 
-	return assembleTTF(tables)
+	out, err := assembleTTF(tables)
+	if err != nil {
+		return nil, nil, err
+	}
+	return out, gidMap, nil
 }
 
 type tableRecord struct {

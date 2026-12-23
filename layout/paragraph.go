@@ -155,7 +155,6 @@ type charInfo struct {
 
 func buildWord(chars []charInfo) Word {
 	var runs []TextRun
-	var width float64
 
 	if len(chars) == 0 {
 		return Word{}
@@ -164,7 +163,6 @@ func buildWord(chars []charInfo) Word {
 	// Group consecutive chars with same style into runs
 	currentRun := chars[0].run
 	currentRun.Text = string(chars[0].ch)
-	width += measureCharWidth(chars[0].ch, chars[0].run.FontSize, chars[0].run.FontFace)
 
 	for i := 1; i < len(chars); i++ {
 		if sameStyle(chars[i].run, currentRun) {
@@ -174,9 +172,20 @@ func buildWord(chars []charInfo) Word {
 			currentRun = chars[i].run
 			currentRun.Text = string(chars[i].ch)
 		}
-		width += measureCharWidth(chars[i].ch, chars[i].run.FontSize, chars[i].run.FontFace)
 	}
 	runs = append(runs, currentRun)
+
+	// Measure per run (shaping-aware) so the width matches what drawLine emits.
+	width := 0.0
+	for _, r := range runs {
+		if r.FontFace != nil && strings.IndexFunc(r.Text, func(c rune) bool { return c > 127 }) >= 0 {
+			width += measureRunWidth(r.Text, r.FontSize, r.FontFace)
+			continue
+		}
+		for _, ch := range r.Text {
+			width += measureCharWidth(ch, r.FontSize, r.FontFace)
+		}
+	}
 
 	return Word{Runs: runs, Width: width}
 }
@@ -337,8 +346,8 @@ func (p *Paragraph) clone() *Paragraph {
 func wordsToRuns(words []Word) []TextRun {
 	var runs []TextRun
 	for i, w := range words {
-		for _, r := range w.Runs {
-			if i > 0 && len(runs) > 0 {
+		for j, r := range w.Runs {
+			if i > 0 && j == 0 && len(runs) > 0 {
 				// Add space before word
 				last := &runs[len(runs)-1]
 				if sameStyle(r, *last) {
@@ -408,18 +417,7 @@ func drawLine(ctx *DrawContext, ln Line, x, pdfY, areaWidth float64, align Align
 			if r.FontFace != nil {
 				if fontKey, glyphs, ok := PrepareShapedText(ctx, r.FontName, r.Bold, r.Italic, r.FontFace, r.Text, r.FontSize); ok {
 					ctx.WriteString(fmt.Sprintf("%.3f %.3f %.3f rg\n", r.Color[0], r.Color[1], r.Color[2]))
-					ctx.WriteString("BT\n")
-					ctx.WriteString(fmt.Sprintf("/%s %.1f Tf\n", fontKey, r.FontSize))
-					baseY := pdfY - ln.Ascent
-					runWidth := 0.0
-					for _, glyph := range glyphs {
-						ctx.WriteString(fmt.Sprintf("1 0 0 1 %.2f %.2f Tm\n%s Tj\n",
-							curX+glyph.XOffset, baseY+glyph.YOffset, glyph.Operand))
-						curX += glyph.XAdvance
-						runWidth += glyph.XAdvance
-					}
-					ctx.WriteString("ET\n")
-					_ = runWidth
+					curX += WriteShapedGlyphs(ctx, fontKey, r.FontSize, glyphs, curX, pdfY-ln.Ascent)
 					continue
 				}
 			}

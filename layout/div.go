@@ -40,8 +40,13 @@ func (d *Div) PlanLayout(area LayoutArea) LayoutPlan {
 	var overflowChildren []Element
 
 	for i, child := range d.Children {
-		childArea := LayoutArea{Width: contentWidth, Height: remaining}
-		plan := child.PlanLayout(childArea)
+		childArea := LayoutArea{Width: contentWidth, Height: remaining, Force: area.Force && childY == 0}
+		var plan LayoutPlan
+		if childArea.Force {
+			plan = PlanForced(child, childArea)
+		} else {
+			plan = child.PlanLayout(childArea)
+		}
 
 		switch plan.Status {
 		case LayoutFull:
@@ -60,12 +65,22 @@ func (d *Div) PlanLayout(area LayoutArea) LayoutPlan {
 				b.Y += d.Box.ContentTop() + childY
 				childBlocks = append(childBlocks, b)
 			}
+			childY += plan.Consumed
 			// Remaining children go to overflow
 			overflowChildren = []Element{plan.Overflow}
 			overflowChildren = append(overflowChildren, d.Children[i+1:]...)
 			goto buildResult
 
 		case LayoutNothing:
+			if area.Force && childY == 0 {
+				continue // unplaceable even on an empty page: skip, don't loop
+			}
+			if childY == 0 && len(childBlocks) == 0 {
+				// Nothing placed yet: report that to the caller (which can
+				// move to a new page) instead of emitting an empty overflow
+				// copy of ourselves.
+				return LayoutPlan{Status: LayoutNothing}
+			}
 			overflowChildren = d.Children[i:]
 			goto buildResult
 		}

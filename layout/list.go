@@ -79,7 +79,7 @@ func (l *List) PlanLayout(area LayoutArea) LayoutPlan {
 
 		// Layout item content
 		if item.Content != nil {
-			plan := item.Content.PlanLayout(LayoutArea{Width: contentWidth, Height: remaining})
+			plan := item.Content.PlanLayout(LayoutArea{Width: contentWidth, Height: remaining, Force: area.Force && curY == 0})
 
 			if plan.Status == LayoutNothing {
 				if curY == 0 {

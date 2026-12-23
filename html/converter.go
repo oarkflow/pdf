@@ -265,6 +265,7 @@ func Convert(htmlString string, opts Options) (*ConvertResult, error) {
 		}
 	}
 
+	elements = groupHeadings(elements)
 	return &ConvertResult{
 		Elements:       elements,
 		HeaderElements: headerEls,
@@ -839,6 +840,7 @@ func (c *converter) convertDiv(node *Node) layout.Element {
 			return nil
 		}
 	}
+	children = groupHeadings(children)
 
 	return &DivElement{
 		Children: children,

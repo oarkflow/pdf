@@ -20,6 +20,11 @@ type ParagraphElement struct {
 	Style    *ComputedStyle
 	BoxModel layout.BoxModel
 	PreWrap  bool
+
+	// cont holds pre-wrapped remaining lines when this element is the
+	// continuation of a paragraph split across pages.
+	cont      []wrappedLine
+	contWidth float64
 }
 
 func (e *ParagraphElement) PlanLayout(area layout.LayoutArea) layout.LayoutPlan {
@@ -42,18 +47,74 @@ func (e *ParagraphElement) PlanLayout(area layout.LayoutArea) layout.LayoutPlan 
 	if contentWidth <= 0 {
 		contentWidth = area.Width
 	}
-	lines := wrapRuns(e.Runs, contentWidth, fontSize)
+	var lines []wrappedLine
+	if e.cont != nil {
+		lines = e.cont
+		if math.Abs(e.contWidth-contentWidth) >= 0.01 {
+			// Column width changed on the new page: re-wrap the remaining text.
+			var runs []layout.TextRun
+			for i, ln := range e.cont {
+				if i > 0 && len(runs) > 0 {
+					sp := runs[len(runs)-1]
+					sp.Text = " "
+					runs = append(runs, sp)
+				}
+				runs = append(runs, ln.runs...)
+			}
+			lines = wrapRuns(runs, contentWidth, fontSize)
+		}
+	} else {
+		lines = wrapRuns(e.Runs, contentWidth, fontSize)
+	}
 	if len(lines) == 0 {
 		return layout.LayoutPlan{Status: layout.LayoutFull}
 	}
 
 	totalHeight := float64(len(lines))*lineHeight + bm.TotalVertical()
+	if totalHeight <= area.Height+0.01 || area.Height <= 0 {
+		block := makeParagraphBlock(lines, totalHeight, area.Width, lineHeight, fontSize, bm, e.Style)
+		return layout.LayoutPlan{
+			Status:   layout.LayoutFull,
+			Consumed: totalHeight,
+			Blocks:   []layout.PlacedBlock{block},
+		}
+	}
 
-	block := makeParagraphBlock(lines, totalHeight, area.Width, lineHeight, fontSize, bm, e.Style)
+	// Does not fit: split between lines.
+	fit := int((area.Height - bm.ContentTop()) / lineHeight)
+	if fit >= len(lines) {
+		// Lines fit but the bottom box edge does not: keep the last line for
+		// the continuation so bottom padding/border stay attached.
+		fit = len(lines) - 1
+	}
+	if fit <= 0 {
+		return layout.LayoutPlan{Status: layout.LayoutNothing}
+	}
+	// Avoid leaving a single widow line on the next page.
+	if len(lines)-fit == 1 && fit > 1 {
+		fit--
+	}
+
+	headBm := bm
+	headBm.MarginBottom, headBm.PaddingBottom, headBm.BorderBottomWidth = 0, 0, 0
+	headHeight := float64(fit)*lineHeight + headBm.TotalVertical()
+	block := makeParagraphBlock(lines[:fit], headHeight, area.Width, lineHeight, fontSize, headBm, e.Style)
+
+	tailBm := bm
+	tailBm.MarginTop, tailBm.PaddingTop, tailBm.BorderTopWidth = 0, 0, 0
+	rest := &ParagraphElement{
+		Runs:      e.Runs,
+		Style:     e.Style,
+		BoxModel:  tailBm,
+		PreWrap:   e.PreWrap,
+		cont:      lines[fit:],
+		contWidth: contentWidth,
+	}
 	return layout.LayoutPlan{
-		Status:   layout.LayoutFull,
-		Consumed: totalHeight,
+		Status:   layout.LayoutPartial,
+		Consumed: headHeight,
 		Blocks:   []layout.PlacedBlock{block},
+		Overflow: rest,
 	}
 }
 
@@ -140,10 +201,16 @@ func (e *DivElement) PlanLayout(area layout.LayoutArea) layout.LayoutPlan {
 	avoidBreak := e.Style != nil && e.Style.PageBreakInside == "avoid"
 
 	for i, child := range e.Children {
-		childPlan := child.PlanLayout(layout.LayoutArea{Width: innerWidth, Height: remaining})
+		childArea := layout.LayoutArea{Width: innerWidth, Height: remaining, Force: area.Force && childY == 0}
+		var childPlan layout.LayoutPlan
+		if childArea.Force {
+			childPlan = layout.PlanForced(child, childArea)
+		} else {
+			childPlan = child.PlanLayout(childArea)
+		}
 		switch childPlan.Status {
 		case layout.LayoutFull:
-			if childPlan.Consumed > remaining {
+			if childPlan.Consumed > remaining && !(area.Force && childY == 0) {
 				if childY == 0 || avoidBreak {
 					return layout.LayoutPlan{Status: layout.LayoutNothing}
 				}
@@ -158,7 +225,7 @@ func (e *DivElement) PlanLayout(area layout.LayoutArea) layout.LayoutPlan {
 			childY += childPlan.Consumed
 			remaining -= childPlan.Consumed
 		case layout.LayoutPartial:
-			if avoidBreak {
+			if avoidBreak && !area.Force {
 				return layout.LayoutPlan{Status: layout.LayoutNothing}
 			}
 			for _, b := range childPlan.Blocks {
@@ -170,6 +237,11 @@ func (e *DivElement) PlanLayout(area layout.LayoutArea) layout.LayoutPlan {
 			overflowChildren = append([]layout.Element{childPlan.Overflow}, e.Children[i+1:]...)
 			goto buildResult
 		case layout.LayoutNothing:
+			if area.Force && childY == 0 {
+				// Cannot be placed even on an empty page: skip it rather than
+				// losing the whole container.
+				continue
+			}
 			if childY == 0 || avoidBreak {
 				return layout.LayoutPlan{Status: layout.LayoutNothing}
 			}
@@ -510,6 +582,56 @@ type TableElement struct {
 	Rows     []TableRow
 	Style    *ComputedStyle
 	BoxModel layout.BoxModel
+
+	// colWidths/colTableW carry the resolved column widths to the continuation
+	// of a table split across pages, so columns stay aligned from page to page.
+	colWidths []float64
+	colTableW float64
+}
+
+// tcell is a table cell resolved to grid coordinates.
+type tcell struct {
+	cell    TableCell
+	col     int
+	colspan int
+	rowspan int
+}
+
+// placeTableCells assigns every cell its starting column, skipping slots taken
+// by rowspans from earlier rows, and returns the number of columns.
+func placeTableCells(rows []TableRow) (grid [][]tcell, numCols int) {
+	grid = make([][]tcell, len(rows))
+	occ := map[[2]int]bool{}
+	for r, row := range rows {
+		col := 0
+		for _, cell := range row.Cells {
+			for occ[[2]int{r, col}] {
+				col++
+			}
+			cs := maxInt(1, cell.Colspan)
+			rs := maxInt(1, cell.Rowspan)
+			if r+rs > len(rows) {
+				rs = len(rows) - r
+			}
+			for rr := r; rr < r+rs; rr++ {
+				for cc := col; cc < col+cs; cc++ {
+					occ[[2]int{rr, cc}] = true
+				}
+			}
+			grid[r] = append(grid[r], tcell{cell: cell, col: col, colspan: cs, rowspan: rs})
+			col += cs
+			if col > numCols {
+				numCols = col
+			}
+		}
+	}
+	return grid, numCols
+}
+
+type tableCellLayout struct {
+	lines []wrappedLine
+	fs    float64
+	lh    float64
 }
 
 func (e *TableElement) PlanLayout(area layout.LayoutArea) layout.LayoutPlan {
@@ -522,30 +644,28 @@ func (e *TableElement) PlanLayout(area layout.LayoutArea) layout.LayoutPlan {
 	cellPad := 6.0
 	defaultFontSize := 10.0
 
-	numCols := tableColumnCount(e.Rows)
+	grid, numCols := placeTableCells(e.Rows)
 	if numCols == 0 {
 		return layout.LayoutPlan{Status: layout.LayoutFull}
 	}
-	colWidths := resolveTableColumnWidths(tableWidth, e.Rows, cellPad, defaultFontSize)
-
-	// Pre-compute wrapped lines and row heights for each row
-	type cellLayout struct {
-		lines []wrappedLine
-		fs    float64
-		lh    float64
-		width float64
+	colWidths := e.colWidths
+	if len(colWidths) != numCols || math.Abs(e.colTableW-tableWidth) > 0.01 {
+		colWidths = resolveTableColumnWidths(tableWidth, e.Rows, cellPad, defaultFontSize)
 	}
-	type rowLayout struct {
-		cells  []cellLayout
-		height float64
-	}
-	rowLayouts := make([]rowLayout, len(e.Rows))
 
-	for ri, row := range e.Rows {
-		rl := rowLayout{}
-		maxH := 0.0
-		colIdx := 0
-		for _, cell := range row.Cells {
+	// Wrap every cell and derive row heights: a row is as tall as its tallest
+	// single-row cell, and a cell spanning rows grows the last row it covers if
+	// the rows together are too short for it.
+	layouts := make([][]tableCellLayout, len(e.Rows))
+	heights := make([]float64, len(e.Rows))
+	cellNeed := func(r, i int) float64 {
+		l := layouts[r][i]
+		return float64(len(l.lines))*l.lh + cellPad*2
+	}
+	for r := range grid {
+		layouts[r] = make([]tableCellLayout, len(grid[r]))
+		for i, pc := range grid[r] {
+			cell := pc.cell
 			fs := defaultFontSize
 			if cell.Style != nil && cell.Style.FontSize > 0 {
 				fs = cell.Style.FontSize
@@ -554,11 +674,7 @@ func (e *TableElement) PlanLayout(area layout.LayoutArea) layout.LayoutPlan {
 			if cell.Style != nil && cell.Style.LineHeight > 0 {
 				lhMul = cell.Style.LineHeight
 			}
-			lh := fs * lhMul
-
-			span := maxInt(1, cell.Colspan)
-			cellWidth := sumColumnWidths(colWidths, colIdx, span)
-			contentW := cellWidth - cellPad*2
+			contentW := sumColumnWidths(colWidths, pc.col, pc.colspan) - cellPad*2
 			if contentW < 0 {
 				contentW = 0
 			}
@@ -566,23 +682,67 @@ func (e *TableElement) PlanLayout(area layout.LayoutArea) layout.LayoutPlan {
 			if len(lines) == 0 {
 				lines = []wrappedLine{{}}
 			}
-			cellH := float64(len(lines))*lh + cellPad*2
-			if cellH > maxH {
-				maxH = cellH
+			layouts[r][i] = tableCellLayout{lines: lines, fs: fs, lh: fs * lhMul}
+			if pc.rowspan == 1 {
+				if h := cellNeed(r, i); h > heights[r] {
+					heights[r] = h
+				}
 			}
-			rl.cells = append(rl.cells, cellLayout{lines: lines, fs: fs, lh: lh, width: cellWidth})
-			colIdx += span
 		}
-		if maxH == 0 {
-			maxH = defaultFontSize*1.4 + cellPad*2
+		if heights[r] == 0 {
+			heights[r] = defaultFontSize*1.4 + cellPad*2
 		}
-		rl.height = maxH
-		rowLayouts[ri] = rl
+	}
+	type spanRef struct{ r, i int }
+	var spans []spanRef
+	for r := range grid {
+		for i, pc := range grid[r] {
+			if pc.rowspan > 1 {
+				spans = append(spans, spanRef{r, i})
+			}
+		}
+	}
+	sort.SliceStable(spans, func(a, b int) bool {
+		pa, pb := grid[spans[a].r][spans[a].i], grid[spans[b].r][spans[b].i]
+		return spans[a].r+pa.rowspan < spans[b].r+pb.rowspan
+	})
+	for _, sp := range spans {
+		pc := grid[sp.r][sp.i]
+		have := 0.0
+		for r := sp.r; r < sp.r+pc.rowspan; r++ {
+			have += heights[r]
+		}
+		if need := cellNeed(sp.r, sp.i); need > have {
+			// Share the shortfall between all spanned rows so the group can be
+			// cut between any two of them.
+			extra := (need - have) / float64(pc.rowspan)
+			for r := sp.r; r < sp.r+pc.rowspan; r++ {
+				heights[r] += extra
+			}
+		}
+	}
+
+	// Rows tied together by rowspans form groups that are not broken across
+	// pages (unless a group is taller than a page).
+	type group = struct{ start, end int }
+	var groups []group
+	for start := 0; start < len(grid); {
+		end := start + 1
+		for r := start; r < end; r++ {
+			for _, pc := range grid[r] {
+				if x := r + pc.rowspan; x > end {
+					end = x
+				}
+			}
+		}
+		groups = append(groups, group{start, end})
+		start = end
 	}
 
 	consumed := bm.ContentTop()
 	var blocks []layout.PlacedBlock
 	availableHeight := area.Height - bm.TotalVertical()
+	tail := bm.PaddingBottom + bm.BorderBottomWidth + bm.MarginBottom
 
 	// Determine header row count (rows with IsHeader cells)
 	headerRowCount := 0
@@ -594,164 +754,426 @@ func (e *TableElement) PlanLayout(area layout.LayoutArea) layout.LayoutPlan {
 		}
 	}
 
-	for rowIdx, row := range e.Rows {
-		cRowHeight := rowLayouts[rowIdx].height
+	colX := func(col int) float64 { return sumColumnWidths(colWidths, 0, col) }
 
-		// Check if this row fits in remaining space
-		if consumed+cRowHeight > availableHeight && rowIdx >= headerRowCount {
-			// Create overflow table with remaining rows
-			overflowRows := make([]TableRow, 0, len(e.Rows)-rowIdx)
-			// Include header rows in overflow so they repeat on next page
-			for i := 0; i < headerRowCount; i++ {
-				overflowRows = append(overflowRows, e.Rows[i])
+	// drawCellBox paints a cell's own background and text.
+	drawCell := func(ctx *layout.DrawContext, cell TableCell, cl tableCellLayout, cellX, topY, cellW, cellH float64) {
+		if cell.Style != nil && cell.Style.BackgroundColor != nil {
+			bg := *cell.Style.BackgroundColor
+			ctx.WriteString(fmt.Sprintf("%.3f %.3f %.3f rg %.2f %.2f %.2f %.2f re f\n",
+				bg[0], bg[1], bg[2], cellX, topY-cellH, cellW, cellH))
+		}
+		contentW := cellW - cellPad*2
+		fn := resolveFontName(cl.fs, cell.IsHeader, false)
+		ensureFont(ctx, fn)
+
+		tc := [3]float64{0.235, 0.263, 0.341}
+		if cell.IsHeader {
+			tc = [3]float64{1, 1, 1}
+		}
+		if cell.Style != nil && (cell.Style.Color != [3]float64{}) {
+			tc = cell.Style.Color
+		}
+		ctx.WriteString(fmt.Sprintf("%.3f %.3f %.3f rg\n", tc[0], tc[1], tc[2]))
+
+		align := "left"
+		if cell.Style != nil && cell.Style.TextAlign != "" {
+			align = cell.Style.TextAlign
+		}
+		textY := topY - cellPad - cl.fs
+		for _, line := range cl.lines {
+			if len(line.runs) == 0 {
+				textY -= cl.lh
+				continue
 			}
-			for i := rowIdx; i < len(e.Rows); i++ {
-				overflowRows = append(overflowRows, e.Rows[i])
+			lineX := cellX + cellPad
+			switch align {
+			case "right":
+				lineX = cellX + cellW - cellPad - line.width
+			case "center":
+				lineX = cellX + cellPad + (contentW-line.width)/2
 			}
-
-			consumed += bm.PaddingBottom + bm.BorderBottomWidth + bm.MarginBottom
-
-			overflow := &TableElement{
-				Rows:     overflowRows,
-				Style:    e.Style,
-				BoxModel: bm,
+			if lineX < cellX+cellPad {
+				lineX = cellX + cellPad
 			}
+			for _, run := range line.runs {
+				runFS := run.FontSize
+				if runFS <= 0 {
+					runFS = cl.fs
+				}
+				run.Bold = run.Bold || cell.IsHeader
+				lineX += drawStyledRun(ctx, run, tc, lineX, textY, textY+runFS)
+			}
+			textY -= cl.lh
+		}
+	}
 
+	var splitRest *TableRow // remainder of a row split across pages
+	splitting := false
+	splitRow := -1
+	groupSplitAt := -1 // row at which a rowspan group was cut across pages
+	type contCell struct {
+		col  int
+		cell TableCell
+	}
+	var contCells []contCell
+
+	// cutGroup ends group g at row k: spanning cells crossing k keep the lines
+	// that fit in the rows above and hand the rest to the next page.
+	cutGroup := func(g *struct{ start, end int }, k int) {
+		for r := g.start; r < k; r++ {
+			for i := range grid[r] {
+				pc := &grid[r][i]
+				if r+pc.rowspan <= k {
+					continue
+				}
+				h1 := 0.0
+				for rr := r; rr < k; rr++ {
+					h1 += heights[rr]
+				}
+				cl := layouts[r][i]
+				n := int((h1 - cellPad*2) / cl.lh)
+				if n < 0 {
+					n = 0
+				}
+				if n > len(cl.lines) {
+					n = len(cl.lines)
+				}
+				rest := pc.cell
+				rest.Runs = nil
+				rest.Rowspan = r + pc.rowspan - k
+				if n < len(cl.lines) {
+					var runs []layout.TextRun
+					for li, ln := range cl.lines[n:] {
+						if li > 0 && len(runs) > 0 {
+							sep := runs[len(runs)-1]
+							sep.Text = " "
+							if cl.lines[n+li-1].brk {
+								sep.Text = "\n"
+							}
+							runs = append(runs, sep)
+						}
+						runs = append(runs, ln.runs...)
+					}
+					rest.Runs = runs
+				}
+				contCells = append(contCells, contCell{col: pc.col, cell: rest})
+				cl.lines = cl.lines[:n]
+				layouts[r][i] = cl
+				pc.rowspan = k - r
+			}
+		}
+		g.end = k
+		groupSplitAt = k
+	}
+
+	for _, g := range groups {
+		gh := 0.0
+		for r := g.start; r < g.end; r++ {
+			gh += heights[r]
+		}
+		if consumed+gh > availableHeight && g.start >= headerRowCount {
+			if g.start == headerRowCount {
+				// First body row(s) of this page do not fit. On a page that
+				// already has other content, a fresh page is enough; on an
+				// empty page (Force) the content is taller than a page.
+				if !area.Force {
+					return layout.LayoutPlan{Status: layout.LayoutNothing}
+				}
+				if g.end-g.start > 1 {
+					// A rowspan group taller than a page: cut it between rows
+					// and continue the spanning cells on the next page.
+					k, acc := g.start, 0.0
+					for k < g.end && consumed+acc+heights[k] <= availableHeight {
+						acc += heights[k]
+						k++
+					}
+					if k > g.start && k < g.end {
+						cutGroup(&g, k)
+						gh = acc
+						goto emit
+					}
+					// Not even its first row fits: drop the spans (blank
+					// cells fill the freed slots) and split rows individually.
+					return e.flattenedGroup(g.start, g.end, grid, numCols).PlanLayout(area)
+				}
+				// Split the single row between wrapped lines.
+				r := g.start
+				pieceH := availableHeight - consumed
+				cont := TableRow{Style: e.Rows[r].Style}
+				pending := false
+				for i, pc := range grid[r] {
+					cl := layouts[r][i]
+					k := int((pieceH - cellPad*2) / cl.lh)
+					if k < 1 {
+						k = 1 // always make progress
+					}
+					rest := pc.cell
+					rest.Runs = nil
+					if k < len(cl.lines) {
+						var runs []layout.TextRun
+						for li, ln := range cl.lines[k:] {
+							if li > 0 && len(runs) > 0 {
+								sep := runs[len(runs)-1]
+								sep.Text = " "
+								if cl.lines[k+li-1].brk {
+									sep.Text = "\n"
+								}
+								runs = append(runs, sep)
+							}
+							runs = append(runs, ln.runs...)
+						}
+						rest.Runs = runs
+						pending = true
+						cl.lines = cl.lines[:k]
+						layouts[r][i] = cl
+					}
+					cont.Cells = append(cont.Cells, rest)
+				}
+				heights[r] = pieceH
+				gh = pieceH
+				if pending {
+					splitRest = &cont
+				}
+				splitting = true
+				splitRow = r
+			} else if k, acc := e.fitRows(g.start, g.end, consumed, availableHeight, heights); g.end-g.start > 1 && k > g.start && k < g.end {
+				// A rowspan group straddles the page end: cut it between rows
+				// instead of leaving the rest of the page blank.
+				cutGroup(&g, k)
+				gh = acc
+			} else {
+				// Overflow table with the remaining rows; header rows repeat.
+				overflowRows := make([]TableRow, 0, len(e.Rows)-g.start)
+				for i := 0; i < headerRowCount; i++ {
+					overflowRows = append(overflowRows, e.Rows[i])
+				}
+				overflowRows = append(overflowRows, e.Rows[g.start:]...)
+				return layout.LayoutPlan{
+					Status:   layout.LayoutPartial,
+					Consumed: consumed + tail,
+					Blocks:   blocks,
+					Overflow: &TableElement{Rows: overflowRows, Style: e.Style, BoxModel: bm, colWidths: colWidths, colTableW: tableWidth},
+				}
+			}
+		}
+
+	emit:
+		// Row blocks (background, single-row cells) for the group.
+		y := consumed
+		groupTop := consumed
+		hasSpan := false
+		for r := g.start; r < g.end; r++ {
+			cRowIdx, cRow, cRowY, cRowHeight := r, e.Rows[r], y, heights[r]
+			var single []int
+			for i, pc := range grid[r] {
+				if pc.rowspan == 1 {
+					single = append(single, i)
+				} else {
+					hasSpan = true
+				}
+			}
+			cGridRow := grid[r]
+			cLayouts := layouts[r]
+			cTableWidth := tableWidth
+			blocks = append(blocks, layout.PlacedBlock{
+				X: 0, Y: cRowY, Width: area.Width, Height: cRowHeight, Tag: "TR",
+				Draw: func(ctx *layout.DrawContext, x, topY float64) {
+					xOff := x + bm.ContentLeft()
+
+					// Row background
+					if len(cRow.Cells) > 0 && cRow.Cells[0].IsHeader {
+						bg := [3]float64{0.243, 0.243, 0.322}
+						if cRow.Style != nil && cRow.Style.BackgroundColor != nil {
+							bg = *cRow.Style.BackgroundColor
+						} else if cRow.Cells[0].Style != nil && cRow.Cells[0].Style.BackgroundColor != nil {
+							bg = *cRow.Cells[0].Style.BackgroundColor
+						}
+						ctx.WriteString(fmt.Sprintf("%.3f %.3f %.3f rg %.2f %.2f %.2f %.2f re f\n",
+							bg[0], bg[1], bg[2], xOff, topY-cRowHeight, cTableWidth, cRowHeight))
+					} else if cRow.Style != nil && cRow.Style.BackgroundColor != nil {
+						bg := *cRow.Style.BackgroundColor
+						ctx.WriteString(fmt.Sprintf("%.3f %.3f %.3f rg %.2f %.2f %.2f %.2f re f\n",
+							bg[0], bg[1], bg[2], xOff, topY-cRowHeight, cTableWidth, cRowHeight))
+					} else if cRowIdx%2 == 0 {
+						bg := [3]float64{0.973, 0.976, 0.984}
+						ctx.WriteString(fmt.Sprintf("%.3f %.3f %.3f rg %.2f %.2f %.2f %.2f re f\n",
+							bg[0], bg[1], bg[2], xOff, topY-cRowHeight, cTableWidth, cRowHeight))
+					}
+
+					for _, i := range single {
+						pc := cGridRow[i]
+						cw := sumColumnWidths(colWidths, pc.col, pc.colspan)
+						drawCell(ctx, pc.cell, cLayouts[i], xOff+colX(pc.col), topY, cw, cRowHeight)
+					}
+
+					// Row bottom border
+					borderY := topY - cRowHeight
+					ctx.WriteString(fmt.Sprintf("0.918 0.929 0.945 RG 0.5 w %.2f %.2f m %.2f %.2f l S\n",
+						xOff, borderY, xOff+cTableWidth, borderY))
+				},
+			})
+			y += heights[r]
+		}
+		if hasSpan {
+			// Spanning cells are painted after every row of the group so row
+			// backgrounds below their first row don't cover them.
+			type spanDraw struct {
+				pc    tcell
+				cl    tableCellLayout
+				row   int
+				cellH float64
+			}
+			var draws []spanDraw
+			offs := map[int]float64{}
+			acc := 0.0
+			for r := g.start; r < g.end; r++ {
+				offs[r] = acc
+				acc += heights[r]
+			}
+			for r := g.start; r < g.end; r++ {
+				for i, pc := range grid[r] {
+					if pc.rowspan > 1 {
+						ch := 0.0
+						for rr := r; rr < r+pc.rowspan; rr++ {
+							ch += heights[rr]
+						}
+						draws = append(draws, spanDraw{pc: pc, cl: layouts[r][i], row: r, cellH: ch})
+					}
+				}
+			}
+			cGh := gh
+			blocks = append(blocks, layout.PlacedBlock{
+				X: 0, Y: groupTop, Width: area.Width, Height: cGh,
+				Draw: func(ctx *layout.DrawContext, x, topY float64) {
+					xOff := x + bm.ContentLeft()
+					for _, d := range draws {
+						cw := sumColumnWidths(colWidths, d.pc.col, d.pc.colspan)
+						cx := xOff + colX(d.pc.col)
+						cy := topY - offs[d.row]
+						// Opaque base so the rows underneath don't show through.
+						bg := [3]float64{1, 1, 1}
+						if d.pc.cell.Style != nil && d.pc.cell.Style.BackgroundColor != nil {
+							bg = *d.pc.cell.Style.BackgroundColor
+						}
+						ctx.WriteString(fmt.Sprintf("%.3f %.3f %.3f rg %.2f %.2f %.2f %.2f re f\n",
+							bg[0], bg[1], bg[2], cx, cy-d.cellH, cw, d.cellH))
+						drawCell(ctx, d.pc.cell, d.cl, cx, cy, cw, d.cellH)
+						ctx.WriteString(fmt.Sprintf("0.918 0.929 0.945 RG 0.5 w %.2f %.2f m %.2f %.2f l S\n",
+							cx, cy-d.cellH, cx+cw, cy-d.cellH))
+					}
+				},
+			})
+		}
+		consumed += gh
+
+		if groupSplitAt >= 0 {
+			consumed += tail
+			k := groupSplitAt
+			rows := append([]TableRow(nil), e.Rows[:headerRowCount]...)
+			// Row k gets the continuation of the spanning cells, in column order.
+			type entry struct {
+				col  int
+				cell TableCell
+			}
+			var ents []entry
+			for _, pc := range grid[k] {
+				ents = append(ents, entry{pc.col, pc.cell})
+			}
+			for _, c := range contCells {
+				ents = append(ents, entry{c.col, c.cell})
+			}
+			sort.SliceStable(ents, func(a, b int) bool { return ents[a].col < ents[b].col })
+			nr := TableRow{Style: e.Rows[k].Style}
+			for _, en := range ents {
+				nr.Cells = append(nr.Cells, en.cell)
+			}
+			rows = append(rows, nr)
+			rows = append(rows, e.Rows[k+1:]...)
 			return layout.LayoutPlan{
 				Status:   layout.LayoutPartial,
 				Consumed: consumed,
 				Blocks:   blocks,
-				Overflow: overflow,
+				Overflow: &TableElement{Rows: rows, Style: e.Style, BoxModel: bm, colWidths: colWidths, colTableW: tableWidth},
 			}
 		}
 
-		cRowIdx := rowIdx
-		cRow := row
-		cRowY := consumed
-		cTableWidth := tableWidth
-		cCellPad := cellPad
-		cBm := bm
-		cRowLayout := rowLayouts[rowIdx]
-
-		block := layout.PlacedBlock{
-			X: 0, Y: cRowY, Width: area.Width, Height: cRowHeight, Tag: "TR",
-			Draw: func(ctx *layout.DrawContext, x, topY float64) {
-				xOff := x + cBm.ContentLeft()
-
-				// Row background
-				if len(cRow.Cells) > 0 && cRow.Cells[0].IsHeader {
-					bg := [3]float64{0.243, 0.243, 0.322}
-					if cRow.Style != nil && cRow.Style.BackgroundColor != nil {
-						bg = *cRow.Style.BackgroundColor
-					} else if len(cRow.Cells) > 0 && cRow.Cells[0].Style != nil && cRow.Cells[0].Style.BackgroundColor != nil {
-						bg = *cRow.Cells[0].Style.BackgroundColor
-					}
-					ctx.WriteString(fmt.Sprintf("%.3f %.3f %.3f rg %.2f %.2f %.2f %.2f re f\n",
-						bg[0], bg[1], bg[2], xOff, topY-cRowHeight, cTableWidth, cRowHeight))
-				} else if cRow.Style != nil && cRow.Style.BackgroundColor != nil {
-					bg := *cRow.Style.BackgroundColor
-					ctx.WriteString(fmt.Sprintf("%.3f %.3f %.3f rg %.2f %.2f %.2f %.2f re f\n",
-						bg[0], bg[1], bg[2], xOff, topY-cRowHeight, cTableWidth, cRowHeight))
-				} else if cRowIdx%2 == 0 {
-					bg := [3]float64{0.973, 0.976, 0.984}
-					ctx.WriteString(fmt.Sprintf("%.3f %.3f %.3f rg %.2f %.2f %.2f %.2f re f\n",
-						bg[0], bg[1], bg[2], xOff, topY-cRowHeight, cTableWidth, cRowHeight))
-				}
-
-				// Per-cell background colors
-				cellX := xOff
-				for ci, cell := range cRow.Cells {
-					if cell.Style != nil && cell.Style.BackgroundColor != nil {
-						bg := *cell.Style.BackgroundColor
-						cw := cRowLayout.cells[ci].width
-						ctx.WriteString(fmt.Sprintf("%.3f %.3f %.3f rg %.2f %.2f %.2f %.2f re f\n",
-							bg[0], bg[1], bg[2], cellX, topY-cRowHeight, cw, cRowHeight))
-					}
-					cellX += cRowLayout.cells[ci].width
-				}
-
-				cellX = xOff
-				for ci, cell := range cRow.Cells {
-					cellWidth := cRowLayout.cells[ci].width
-					fs := cRowLayout.cells[ci].fs
-					lh := cRowLayout.cells[ci].lh
-					lines := cRowLayout.cells[ci].lines
-					contentW := cellWidth - cCellPad*2
-
-					fn := resolveFontName(fs, cell.IsHeader, false)
-					ensureFont(ctx, fn)
-
-					// Determine text color
-					tc := [3]float64{0.235, 0.263, 0.341}
-					if cell.IsHeader {
-						tc = [3]float64{1, 1, 1}
-						if cell.Style != nil && (cell.Style.Color != [3]float64{}) {
-							tc = cell.Style.Color
-						}
-						ctx.WriteString(fmt.Sprintf("%.3f %.3f %.3f rg\n", tc[0], tc[1], tc[2]))
-					} else {
-						if cell.Style != nil && (cell.Style.Color != [3]float64{}) {
-							tc = cell.Style.Color
-						}
-						ctx.WriteString(fmt.Sprintf("%.3f %.3f %.3f rg\n", tc[0], tc[1], tc[2]))
-					}
-
-					// Determine text alignment from cell style
-					align := "left"
-					if cell.Style != nil && cell.Style.TextAlign != "" {
-						align = cell.Style.TextAlign
-					}
-
-					// Draw each wrapped line
-					textY := topY - cCellPad - fs
-					for _, line := range lines {
-						if len(line.runs) == 0 {
-							textY -= lh
-							continue
-						}
-
-						// Calculate line X based on alignment
-						lineX := cellX + cCellPad
-						switch align {
-						case "right":
-							lineX = cellX + cellWidth - cCellPad - line.width
-						case "center":
-							lineX = cellX + cCellPad + (contentW-line.width)/2
-						}
-						if lineX < cellX+cCellPad {
-							lineX = cellX + cCellPad
-						}
-
-						for _, run := range line.runs {
-							runFS := run.FontSize
-							if runFS <= 0 {
-								runFS = fs
-							}
-							run.Bold = run.Bold || cell.IsHeader
-							lineX += drawStyledRun(ctx, run, tc, lineX, textY, textY+runFS)
-						}
-						textY -= lh
-					}
-
-					cellX += cellWidth
-				}
-
-				// Row bottom border
-				borderY := topY - cRowHeight
-				ctx.WriteString(fmt.Sprintf("0.918 0.929 0.945 RG 0.5 w %.2f %.2f m %.2f %.2f l S\n",
-					xOff, borderY, xOff+cTableWidth, borderY))
-			},
+		if splitting {
+			consumed += tail
+			var rows []TableRow
+			rows = append(rows, e.Rows[:headerRowCount]...)
+			if splitRest != nil {
+				rows = append(rows, *splitRest)
+			}
+			rows = append(rows, e.Rows[splitRow+1:]...)
+			if len(rows) == headerRowCount {
+				return layout.LayoutPlan{Status: layout.LayoutFull, Consumed: consumed, Blocks: blocks}
+			}
+			return layout.LayoutPlan{
+				Status:   layout.LayoutPartial,
+				Consumed: consumed,
+				Blocks:   blocks,
+				Overflow: &TableElement{Rows: rows, Style: e.Style, BoxModel: bm, colWidths: colWidths, colTableW: tableWidth},
+			}
 		}
-		blocks = append(blocks, block)
-		consumed += cRowHeight
 	}
-	consumed += bm.PaddingBottom + bm.BorderBottomWidth + bm.MarginBottom
+	consumed += tail
 
 	return layout.LayoutPlan{
 		Status:   layout.LayoutFull,
 		Consumed: consumed,
 		Blocks:   blocks,
 	}
+}
+
+// fitRows returns how many rows from start (exclusive end index k) fit in the
+// space left, and their combined height.
+func (e *TableElement) fitRows(start, end int, consumed, avail float64, heights []float64) (int, float64) {
+	k, acc := start, 0.0
+	for k < end && consumed+acc+heights[k] <= avail {
+		acc += heights[k]
+		k++
+	}
+	return k, acc
+}
+
+// flattenedGroup returns a copy of the table in which the rowspans of rows
+// [start,end) are removed; the slots they covered become blank cells.
+func (e *TableElement) flattenedGroup(start, end int, grid [][]tcell, numCols int) *TableElement {
+	nt := *e
+	nt.Rows = append([]TableRow(nil), e.Rows...)
+	covered := map[[2]int]bool{}
+	for r := start; r < end; r++ {
+		for _, pc := range grid[r] {
+			for rr := r; rr < r+pc.rowspan; rr++ {
+				for cc := pc.col; cc < pc.col+pc.colspan; cc++ {
+					covered[[2]int{rr, cc}] = true
+				}
+			}
+		}
+	}
+	for r := start; r < end; r++ {
+		byCol := map[int]tcell{}
+		for _, pc := range grid[r] {
+			byCol[pc.col] = pc
+		}
+		row := TableRow{Style: e.Rows[r].Style}
+		for c := 0; c < numCols; {
+			if pc, ok := byCol[c]; ok {
+				cell := pc.cell
+				cell.Rowspan = 1
+				row.Cells = append(row.Cells, cell)
+				c += pc.colspan
+				continue
+			}
+			if covered[[2]int{r, c}] {
+				row.Cells = append(row.Cells, TableCell{Colspan: 1, Rowspan: 1})
+			}
+			c++
+		}
+		nt.Rows[r] = row
+	}
+	return &nt
 }
 
 // ImageElement renders an image.
@@ -1616,6 +2038,7 @@ func resolveGridTrackWidths(columns []GridTrack, availableWidth float64) []float
 type wrappedLine struct {
 	runs  []layout.TextRun
 	width float64
+	brk   bool // line ended with an explicit line break
 }
 
 type cr struct {
@@ -1728,6 +2151,9 @@ func wrapRuns(runs []layout.TextRun, maxWidth, defaultFontSize float64) []wrappe
 	for _, seg := range segments {
 		if seg.breakLine {
 			flushLine(true)
+			if len(lines) > 0 {
+				lines[len(lines)-1].brk = true
+			}
 			continue
 		}
 		if seg.space {
@@ -1775,7 +2201,22 @@ type charRun = cr
 
 func measureCR(chars []cr) float64 {
 	w := 0.0
-	for _, c := range chars {
+	for i := 0; i < len(chars); i++ {
+		c := chars[i]
+		// Non-ASCII text in an embedded face is measured as a shaped cluster
+		// run so the width matches what is actually drawn (GSUB/GPOS
+		// substitutions and mark positioning change advances).
+		if c.run.FontFace != nil && c.ch > 127 {
+			j := i
+			var sb strings.Builder
+			for j < len(chars) && chars[j].run.FontFace == c.run.FontFace && chars[j].run.FontSize == c.run.FontSize {
+				sb.WriteRune(chars[j].ch)
+				j++
+			}
+			w += measureStrWithFace(sb.String(), c.run.FontSize, c.run.FontFace)
+			i = j - 1
+			continue
+		}
 		if c.run.FontFace != nil {
 			w += charWidthWithFace(c.ch, c.run.FontSize, c.run.FontFace)
 		} else {
@@ -1816,17 +2257,8 @@ func takeCharsFitting(chars []cr, maxWidth float64) ([]cr, float64, []cr) {
 }
 
 func tableColumnCount(rows []TableRow) int {
-	maxCols := 0
-	for _, row := range rows {
-		cols := 0
-		for _, cell := range row.Cells {
-			cols += maxInt(1, cell.Colspan)
-		}
-		if cols > maxCols {
-			maxCols = cols
-		}
-	}
-	return maxCols
+	_, n := placeTableCells(rows)
+	return n
 }
 
 func resolveTableColumnWidths(tableWidth float64, rows []TableRow, cellPad, defaultFontSize float64) []float64 {
@@ -1839,10 +2271,10 @@ func resolveTableColumnWidths(tableWidth float64, rows []TableRow, cellPad, defa
 	prefWidths := make([]float64, numCols)
 	stretchWeights := tableColumnStretchWeights(rows, numCols)
 
-	for _, row := range rows {
-		colIdx := 0
-		for _, cell := range row.Cells {
-			span := maxInt(1, cell.Colspan)
+	grid, _ := placeTableCells(rows)
+	for _, cells := range grid {
+		for _, pc := range cells {
+			cell, colIdx, span := pc.cell, pc.col, pc.colspan
 			minW, prefW := measureRunsForColumnSizing(cell.Runs, defaultFontSize)
 			minW += cellPad * 2
 			prefW += cellPad * 2
@@ -1866,8 +2298,6 @@ func resolveTableColumnWidths(tableWidth float64, rows []TableRow, cellPad, defa
 					}
 				}
 			}
-
-			colIdx += span
 		}
 	}
 
@@ -1943,10 +2373,10 @@ func tableColumnStretchWeights(rows []TableRow, numCols int) []float64 {
 	}
 
 	colIdxs := make([]int, numCols)
-	for _, row := range rows {
-		colIdx := 0
-		for _, cell := range row.Cells {
-			span := maxInt(1, cell.Colspan)
+	grid, _ := placeTableCells(rows)
+	for _, cells := range grid {
+		for _, pc := range cells {
+			cell, colIdx, span := pc.cell, pc.col, pc.colspan
 			weight := tableCellStretchWeight(cell)
 			for i := 0; i < span && colIdx+i < numCols; i++ {
 				if colIdxs[colIdx+i] == 0 || weight > weights[colIdx+i] {
@@ -1954,7 +2384,6 @@ func tableColumnStretchWeights(rows []TableRow, numCols int) []float64 {
 				}
 				colIdxs[colIdx+i]++
 			}
-			colIdx += span
 		}
 	}
 	return weights
@@ -2384,17 +2813,8 @@ func drawStyledRun(ctx *layout.DrawContext, run layout.TextRun, defaultColor [3]
 
 	if run.FontFace != nil {
 		if shapedFont, glyphs, ok := layout.PrepareShapedText(ctx, fontName, run.Bold, run.Italic, run.FontFace, text, fs); ok {
-			ctx.WriteString(fmt.Sprintf("BT\n/%s %.1f Tf\n%.3f %.3f %.3f rg\n",
-				shapedFont, fs, color[0], color[1], color[2]))
-			curX := x
-			curY := baselineY
-			for _, glyph := range glyphs {
-				ctx.WriteString(fmt.Sprintf("1 0 0 1 %.2f %.2f Tm\n%s Tj\n",
-					curX+glyph.XOffset, curY+glyph.YOffset, glyph.Operand))
-				curX += glyph.XAdvance
-				curY += glyph.YAdvance
-			}
-			ctx.WriteString("ET\n")
+			ctx.WriteString(fmt.Sprintf("%.3f %.3f %.3f rg\n", color[0], color[1], color[2]))
+			layout.WriteShapedGlyphs(ctx, shapedFont, fs, glyphs, x, baselineY)
 			width := shapedGlyphsWidth(glyphs)
 			if run.Link != "" && width > 0 {
 				ctx.AddLink(x, lineTopY-fs, x+width, lineTopY, run.Link)
@@ -3400,5 +3820,73 @@ func isVerticalPositionKeyword(token string) bool {
 		return true
 	default:
 		return false
+	}
+}
+
+// keepWithNextElement keeps a heading on the same page as the start of the
+// element that follows it. If the heading would be stranded at the bottom of a
+// page, both move to the next page.
+type keepWithNextElement struct {
+	Head layout.Element
+	Next layout.Element
+}
+
+// groupHeadings wraps every heading together with the element after it.
+func groupHeadings(els []layout.Element) []layout.Element {
+	if len(els) < 2 {
+		return els
+	}
+	out := make([]layout.Element, len(els))
+	copy(out, els)
+	for i := len(out) - 2; i >= 0; i-- {
+		if _, ok := out[i].(*HeadingElement); !ok {
+			continue
+		}
+		// Stacked headings stay separate elements; only the last heading of a
+		// run is tied to the content after it.
+		if _, nextIsHeading := out[i+1].(*HeadingElement); !nextIsHeading {
+			out[i] = &keepWithNextElement{Head: out[i], Next: out[i+1]}
+			out = append(out[:i+1], out[i+2:]...)
+		}
+	}
+	return out
+}
+
+func (k *keepWithNextElement) PlanLayout(area layout.LayoutArea) layout.LayoutPlan {
+	hp := k.Head.PlanLayout(area)
+	switch hp.Status {
+	case layout.LayoutNothing:
+		return hp
+	case layout.LayoutPartial:
+		if hp.Overflow != nil {
+			hp.Overflow = &keepWithNextElement{Head: hp.Overflow, Next: k.Next}
+		} else {
+			hp.Overflow = k.Next
+		}
+		return hp
+	}
+	rem := area.Height - hp.Consumed
+	np := k.Next.PlanLayout(layout.LayoutArea{Width: area.Width, Height: rem})
+	if np.Status == layout.LayoutNothing || (np.Status == layout.LayoutFull && np.Consumed > rem+0.5) {
+		if !area.Force {
+			return layout.LayoutPlan{Status: layout.LayoutNothing}
+		}
+		// Already on an empty page: the following content is taller than the
+		// page, so force it to start right under the heading and flow on.
+		if rem < 24 {
+			return layout.LayoutPlan{Status: layout.LayoutPartial, Consumed: hp.Consumed, Blocks: hp.Blocks, Overflow: k.Next}
+		}
+		np = layout.PlanForced(k.Next, layout.LayoutArea{Width: area.Width, Height: rem})
+	}
+	blocks := append([]layout.PlacedBlock(nil), hp.Blocks...)
+	for _, b := range np.Blocks {
+		b.Y += hp.Consumed
+		blocks = append(blocks, b)
+	}
+	return layout.LayoutPlan{
+		Status:   np.Status,
+		Consumed: hp.Consumed + np.Consumed,
+		Blocks:   blocks,
+		Overflow: np.Overflow,
 	}
 }
